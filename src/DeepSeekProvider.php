@@ -17,11 +17,15 @@ namespace PapiAI\DeepSeek;
 use Generator;
 use PapiAI\Core\Contracts\NamedToolSelectableInterface;
 use PapiAI\Core\Contracts\ProviderInterface;
+use PapiAI\Core\Contracts\TransportInterface;
 use PapiAI\Core\Effort;
 use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
 use PapiAI\Core\Exception\UnknownEffortException;
+use PapiAI\Core\Http\CurlTransport;
+use PapiAI\Core\Http\HttpRequest;
+use PapiAI\Core\Http\ProviderTransport;
 use PapiAI\Core\Http\Timeouts;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
@@ -39,8 +43,8 @@ use RuntimeException;
  * API, handling format conversion in both directions. Supports chat completions, streaming,
  * tool calling, and structured JSON output.
  *
- * Authentication is via Bearer token in the Authorization header. All HTTP is done with ext-curl
- * directly, with no HTTP abstraction layer.
+ * Authentication is via Bearer token in the Authorization header. All HTTP goes through core's transport,
+ * which uses ext-curl unless another is given.
  *
  * Supported models:
  *   - deepseek-chat (general purpose)
@@ -84,13 +88,17 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
     /** @var array<string, string> reasoning_content keyed by the tool call ids it produced, for replay */
     private array $reasoning = [];
 
+    private readonly ProviderTransport $http;
+
     public function __construct(
         private readonly string $apiKey,
         private readonly string $defaultModel = self::MODEL_DEEPSEEK_FLASH,
         private readonly int $defaultMaxTokens = 4096,
         private readonly ?Effort $defaultEffort = null,
         private readonly Timeouts $timeouts = new Timeouts(),
+        ?TransportInterface $transport = null,
     ) {
+        $this->http = new ProviderTransport($this->getName(), $transport ?? new CurlTransport($timeouts));
     }
 
     /**
@@ -107,7 +115,7 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
      * @throws AuthenticationException When the API key is invalid (HTTP 401)
      * @throws RateLimitException      When rate limits are exceeded (HTTP 429)
      * @throws ProviderException       When the API returns any other error (HTTP 4xx/5xx)
-     * @throws RuntimeException        When the cURL request itself fails
+     * @throws RuntimeException        When the request gets no answer
      */
     public function chat(array $messages, array $options = []): Response
     {
@@ -129,7 +137,7 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
      *
      * @return iterable<StreamChunk> Stream of partial response chunks
      *
-     * @throws RuntimeException When the cURL request itself fails
+     * @throws RuntimeException When the request gets no answer
      */
     public function stream(array $messages, array $options = []): iterable
     {
@@ -481,31 +489,18 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
      * @throws AuthenticationException When the API key is invalid (HTTP 401)
      * @throws RateLimitException      When rate limits are exceeded (HTTP 429)
      * @throws ProviderException       When the API returns any other error (HTTP 4xx/5xx)
-     * @throws RuntimeException        When the cURL request itself fails
+     * @throws RuntimeException        When the request gets no answer
      */
     protected function request(array $payload): array
     {
-        $ch = curl_init($this->chatUrl());
-
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'Authorization: Bearer ' . $this->apiKey,
-            ],
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        if ($error !== '') {
-            throw new RuntimeException("DeepSeek API request failed: {$error}");
-        }
+        $answer = $this->http->send(new HttpRequest(
+            'POST',
+            $this->chatUrl(),
+            ['Content-Type: application/json', 'Authorization: Bearer ' . $this->apiKey],
+            (string) json_encode($payload),
+        ));
+        $response = $answer->body;
+        $httpCode = $answer->status;
 
         $data = json_decode($response, true);
 
@@ -568,33 +563,29 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
      */
     protected function streamRequest(array $payload): Generator
     {
-        $ch = curl_init($this->chatUrl());
+        $stream = $this->http->stream(new HttpRequest(
+            'POST',
+            $this->chatUrl(),
+            ['Content-Type: application/json', 'Authorization: Bearer ' . $this->apiKey],
+            (string) json_encode($payload),
+        ));
 
-        $buffer = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'Authorization: Bearer ' . $this->apiKey,
-            ],
-            CURLOPT_WRITEFUNCTION => function ($ch, $data) use (&$buffer) {
-                $buffer .= $data;
+        if ($stream->status >= 400) {
+            yield from $this->eventsIn($stream->status, '', $stream->body());
 
-                return strlen($data);
-            },
-        ]);
-        $this->timeouts->applyToStream($ch);
+            return;
+        }
 
-        curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-
-        yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer);
+        foreach ($stream->lines() as $line) {
+            yield from $this->eventsIn($stream->status, '', $line);
+        }
     }
 
     /**
      * The events of a streamed response, or the failure that came in their place: a request
      * that never reached the API, or one it refused.
+     *
+     * @param string $transportError Deprecated: the transport reports a request that got no answer, so nothing is passed here
      *
      * @return Generator<int, array<array-key, mixed>>
      */
