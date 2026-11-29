@@ -22,6 +22,7 @@ use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
 use PapiAI\Core\Exception\UnknownEffortException;
+use PapiAI\Core\Http\Timeouts;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
 use PapiAI\Core\Role;
@@ -88,6 +89,7 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
         private readonly string $defaultModel = self::MODEL_DEEPSEEK_FLASH,
         private readonly int $defaultMaxTokens = 4096,
         private readonly ?Effort $defaultEffort = null,
+        private readonly Timeouts $timeouts = new Timeouts(),
     ) {
     }
 
@@ -462,6 +464,14 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
     }
 
     /**
+     * The URL chat and streaming post to. Protected so a test double can point it elsewhere.
+     */
+    protected function chatUrl(): string
+    {
+        return self::API_URL;
+    }
+
+    /**
      * Send a synchronous POST request to the DeepSeek API.
      *
      * @param array $payload JSON-encodable request body
@@ -475,7 +485,7 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
      */
     protected function request(array $payload): array
     {
-        $ch = curl_init(self::API_URL);
+        $ch = curl_init($this->chatUrl());
 
         curl_setopt_array($ch, [
             CURLOPT_POST => true,
@@ -486,8 +496,10 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
                 'Authorization: Bearer ' . $this->apiKey,
             ],
         ]);
+        $this->timeouts->applyTo($ch);
 
         $response = curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
@@ -556,7 +568,7 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
      */
     protected function streamRequest(array $payload): Generator
     {
-        $ch = curl_init(self::API_URL);
+        $ch = curl_init($this->chatUrl());
 
         $buffer = '';
         curl_setopt_array($ch, [
@@ -572,8 +584,10 @@ class DeepSeekProvider implements ProviderInterface, NamedToolSelectableInterfac
                 return strlen($data);
             },
         ]);
+        $this->timeouts->applyToStream($ch);
 
         curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
 
         yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer);
     }
